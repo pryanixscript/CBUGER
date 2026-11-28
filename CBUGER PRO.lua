@@ -4252,6 +4252,10 @@ end
 Data.UI_TRANSLATIONS[Fn.decodeSafe(u8"Положите PNG/JPG/BMP в папку:")] = "Place PNG/JPG/BMP files in the folder:"
 
 local CBUGER_IMGUI_TRANSLATION_PATCH = { originals = {}, wrappers = {} }
+local function CBUGER_IMGUI_RAWSET(name, value)
+    local ok = pcall(rawset, imgui, name, value)
+    if not ok then imgui[name] = value end
+end
 local function CBUGER_WRAP_IMGUI_TRANSLATION(name, arg_index)
     local original = imgui[name]
     if type(original) ~= 'function' then return end
@@ -4275,7 +4279,7 @@ local function CBUGER_WRAP_IMGUI_TRANSLATION(name, arg_index)
     end
     CBUGER_IMGUI_TRANSLATION_PATCH.originals[name] = original
     CBUGER_IMGUI_TRANSLATION_PATCH.wrappers[name] = wrapper
-    imgui[name] = wrapper
+    CBUGER_IMGUI_RAWSET(name, wrapper)
 end
 for _, name in ipairs({
     'Text', 'TextDisabled', 'TextWrapped', 'TextUnformatted', 'BulletText', 'SetTooltip',
@@ -4297,7 +4301,7 @@ CBUGER_WRAP_IMGUI_TRANSLATION('LabelText', 12)
 CBUGER_WRAP_IMGUI_TRANSLATION('InputTextWithHint', 12)
 function CBUGER_RESTORE_IMGUI_TRANSLATION_PATCH()
     for name, wrapper in pairs(CBUGER_IMGUI_TRANSLATION_PATCH.wrappers) do
-        if imgui[name] == wrapper then imgui[name] = CBUGER_IMGUI_TRANSLATION_PATCH.originals[name] end
+        if imgui[name] == wrapper then CBUGER_IMGUI_RAWSET(name, CBUGER_IMGUI_TRANSLATION_PATCH.originals[name]) end
     end
 end
 
