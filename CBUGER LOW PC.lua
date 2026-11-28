@@ -3405,6 +3405,10 @@ end
 Data.UI_TRANSLATIONS[Fn.decodeSafe(u8"Положите PNG/JPG/BMP в папку:")] = "Place PNG/JPG/BMP files in the folder:"
 
 local CBUGER_IMGUI_TRANSLATION_PATCH = { originals = {}, wrappers = {} }
+local function CBUGER_IMGUI_RAWSET(name, value)
+    local ok = pcall(rawset, imgui, name, value)
+    if not ok then imgui[name] = value end
+end
 local function CBUGER_WRAP_IMGUI_TRANSLATION(name, arg_index)
     local original = imgui[name]
     if type(original) ~= 'function' then return end
@@ -3428,7 +3432,7 @@ local function CBUGER_WRAP_IMGUI_TRANSLATION(name, arg_index)
     end
     CBUGER_IMGUI_TRANSLATION_PATCH.originals[name] = original
     CBUGER_IMGUI_TRANSLATION_PATCH.wrappers[name] = wrapper
-    imgui[name] = wrapper
+    CBUGER_IMGUI_RAWSET(name, wrapper)
 end
 for _, name in ipairs({
     'Text', 'TextDisabled', 'TextWrapped', 'TextUnformatted', 'BulletText', 'SetTooltip',
@@ -3450,7 +3454,7 @@ CBUGER_WRAP_IMGUI_TRANSLATION('LabelText', 12)
 CBUGER_WRAP_IMGUI_TRANSLATION('InputTextWithHint', 12)
 function CBUGER_RESTORE_IMGUI_TRANSLATION_PATCH()
     for name, wrapper in pairs(CBUGER_IMGUI_TRANSLATION_PATCH.wrappers) do
-        if imgui[name] == wrapper then imgui[name] = CBUGER_IMGUI_TRANSLATION_PATCH.originals[name] end
+        if imgui[name] == wrapper then CBUGER_IMGUI_RAWSET(name, CBUGER_IMGUI_TRANSLATION_PATCH.originals[name]) end
     end
 end
 
@@ -8494,6 +8498,7 @@ Lib.imgui.TextColored(Lib.imgui.ImVec4(td_[1],td_[2],td_[3],(td_[4] or 1)),Fn.T(
                                     elseif id == 'hm' then _on = Data.hm.run[0] and true or false
                                     elseif id == 'cbug' then _on = Data.cbug.cfg.settings.active and true or false
                                     elseif id == 'board' then _on = Data.board.cfg.settings.active and true or false
+                                    elseif id == 'hz' then _on = Data.hz.enabled and true or false
                                     elseif id == 'keymap' then _on = Fn.KS.enabled[0] and true or false
                                     end
                                 end)
@@ -8726,6 +8731,10 @@ Lib.imgui.TextColored(Lib.imgui.ImVec4(td_[1],td_[2],td_[3],(td_[4] or 1)),Fn.T(
                                 Fn.drawBoardUI(cw)
                             end
                             fixed_gap("g_train_board", 16)
+                            if tsec('hz', safe_icon({"PERSON", "USER", "CROSSHAIRS"}, fa.GEAR), Fn.T(u8"Зоны попаданий")) then
+                                Fn.drawHitZonesUI(cw)
+                            end
+                            fixed_gap("g_train_hz", 16)
                         end)
                    Lib.imgui.EndChild()
                     if neon.eye_anim_state < 0.05 then
@@ -11701,6 +11710,10 @@ do
         gr_ring         = 8.9,
         bt_board_crmove = 10.0,
         bt_board_rec    = 10.0,
+        bt_hzreset      = 10.0,
+        ch_hz_dir       = 10.0,
+        ch_hz_nav       = 10.0,
+        ch_hz_body      = 10.0,
         tg_keymap_active = 2.5,
         gr_keymap_scale = 2.5,
     }
@@ -12976,6 +12989,293 @@ do
 end
 
 do
+    local im = Lib.imgui
+    local V2, V4 = im.ImVec2, im.ImVec4
+    local HZ = { enabled = false, dir = 1, sel = 0, dirty = false, nicks = {}, nicks_dirty = true, thread_started = false }
+    Data.hz = HZ
+    local FILE = CBUGER_CONFIG .. 'Training_HitZones.json'
+    local BODYPART_KEY = {
+        [0] = 'chest', [1] = 'chest', [2] = 'chest', [3] = 'chest', [4] = 'belly',
+        [5] = 'larm', [6] = 'rarm', [7] = 'lleg', [8] = 'rleg', [9] = 'head',
+    }
+    local ZONES = {
+        { label = u8"Голова", hk = 'head',  cx = 0,   cy = 18,  rx = 17, ry = 19 },
+        { label = u8"Грудь",  hk = 'chest', cx = 0,   cy = 63,  rx = 24, ry = 27 },
+        { label = u8"Живот",  hk = 'belly', cx = 0,   cy = 102, rx = 19, ry = 17 },
+        { label = u8"Л.рука", hk = 'larm',  cx = -36, cy = 70,  rx = 10, ry = 31 },
+        { label = u8"П.рука", hk = 'rarm',  cx = 36,  cy = 70,  rx = 10, ry = 31 },
+        { label = u8"Л.нога", hk = 'lleg',  cx = -15, cy = 150, rx = 12, ry = 34 },
+        { label = u8"П.нога", hk = 'rleg',  cx = 15,  cy = 150, rx = 12, ry = 34 },
+    }
+
+    local function newHits() return { head = 0, chest = 0, belly = 0, larm = 0, rarm = 0, lleg = 0, rleg = 0 } end
+    local function fix(t)
+        if type(t) ~= 'table' then t = {} end
+        for k in pairs(newHits()) do t[k] = tonumber(t[k]) or 0 end
+        return t
+    end
+    local D = { my = newHits(), recv = newHits(), players = {} }
+
+    local function load()
+        local data = CBUGER_SAFE_LOAD_JSON(FILE, function(v) return type(v) == 'table' end)
+        if not data then return end
+        HZ.enabled = data.enabled == true
+        D.my, D.recv = fix(data.my), fix(data.recv)
+        if type(data.players) == 'table' then
+            for nick, p in pairs(data.players) do
+                if type(p) == 'table' then D.players[tostring(nick)] = { out = fix(p.out), inc = fix(p.inc) } end
+            end
+        end
+    end
+    pcall(load)
+
+    function HZ.save()
+        local ok, js = pcall(encodeJson, { enabled = HZ.enabled, my = D.my, recv = D.recv, players = D.players })
+        if not ok or type(js) ~= 'string' then return false end
+        if CBUGER_SAFE_WRITE_FILE(FILE, js) then HZ.dirty = false; return true end
+        return false
+    end
+
+    local function record(id, bodypart, out)
+        if not HZ.enabled then return end
+        local zk = BODYPART_KEY[bodypart]
+        if not zk then return end
+        local t = out and D.my or D.recv
+        t[zk] = (t[zk] or 0) + 1
+        if type(id) == 'number' and id >= 0 and id < 65535 and sampIsPlayerConnected(id) then
+            local ok, nick = pcall(sampGetPlayerNickname, id)
+            if ok and nick and nick ~= '' then
+                local p = D.players[nick]
+                if not p then p = { out = newHits(), inc = newHits() }; D.players[nick] = p; HZ.nicks_dirty = true end
+                local pt = out and p.out or p.inc
+                pt[zk] = (pt[zk] or 0) + 1
+            end
+        end
+        HZ.dirty = true
+    end
+    CBUGER_HZ_onSendGiveDamage = function(id, damage, weapon, bodypart) record(id, bodypart, true) end
+    CBUGER_HZ_onSendTakeDamage = function(id, damage, weapon, bodypart) record(id, bodypart, false) end
+
+    local function refresh_nicks()
+        if not HZ.nicks_dirty then return end
+        local list = {}
+        for nick in pairs(D.players) do list[#list + 1] = nick end
+        table.sort(list)
+        HZ.nicks = list
+        HZ.nicks_dirty = false
+    end
+
+    local function set_enabled(v)
+        HZ.enabled = v and true or false
+        HZ.save()
+    end
+
+    local function current()
+        refresh_nicks()
+        local nick = HZ.sel > 0 and HZ.nicks[HZ.sel] or nil
+        if nick and D.players[nick] then
+            return (HZ.dir == 1) and D.players[nick].out or D.players[nick].inc, nick
+        end
+        HZ.sel = 0
+        return (HZ.dir == 1) and D.my or D.recv, nil
+    end
+
+    local function heat(t)
+        return math.min(0.10 + t * 0.90, 1.0), math.max(0.65 - t * 0.55, 0.0), math.max(0.90 - t * 0.90, 0.0)
+    end
+
+    local function drawEll(dl, cx, cy, rx, ry, fill, line, thick)
+        local N = 20
+        local prev
+        local first
+        for i = 0, N - 1 do
+            local a = (i / N) * math.pi * 2
+            local pt = V2(cx + math.cos(a) * rx, cy + math.sin(a) * ry)
+            if fill and prev then dl:AddTriangleFilled(V2(cx, cy), prev, pt, fill) end
+            if line and prev then dl:AddLine(prev, pt, line, thick or 1.2) end
+            if not first then first = pt end
+            prev = pt
+        end
+        if fill then dl:AddTriangleFilled(V2(cx, cy), prev, first, fill) end
+        if line then dl:AddLine(prev, first, line, thick or 1.2) end
+    end
+
+    Fn.drawHitZonesUI = function(cw)
+        local T = Fn.T
+        local a = neon.main_alpha
+        local W = cw - 40
+        local function gap(n) im.Dummy(V2(0, n)) end
+        local function hand() if im.IsItemHovered() then Data.nfn.set_hand_cursor() end end
+        local function pc(r, g, b, al) return Data.nfn.pack_color(r, g, b, al, false, a) end
+
+        local stc = HZ.enabled and V4(0.3, 1.0, 0.4, 1.0) or V4(1.0, 0.35, 0.35, 1.0)
+        im.TextColored(stc, HZ.enabled and T(u8"Зоны АКТИВНЫ") or T(u8"Зоны ВЫКЛЮЧЕНЫ"))
+        im.SameLine(); im.TextDisabled(T(u8"(/hz)"))
+        gap(6)
+
+        HZ.p_enabled = HZ.p_enabled or im.new.bool(false)
+        HZ.p_enabled[0] = HZ.enabled
+        Data.fixed_toggle_pending_x = Data.ofs_get and Data.ofs_get('tg_hz_active', 0.0) or nil
+        Data.nfn.ios_toggle(T(u8"Трекинг зон попаданий"), HZ.p_enabled, a)
+        if HZ.p_enabled[0] ~= HZ.enabled then set_enabled(HZ.p_enabled[0]) end
+        gap(6)
+
+        local c_btn = Data.neon_active_colors[im.Col.Button] or { 0.2, 0.2, 0.2, 0.9 }
+        local c_act = Data.neon_active_colors[im.Col.ButtonActive] or c_btn
+        local c_hov = Data.neon_active_colors[im.Col.ButtonHovered] or c_btn
+        local bw = (W - 4) / 2
+        local names = { T(u8"Мои"), T(u8"Чужие") }
+        Data.ofs_row('ch_hz_dir')
+        for i = 1, 2 do
+            if i > 1 then im.SameLine(0, 4) end
+            local on = HZ.dir == i
+            local c = on and c_act or c_btn
+            im.PushStyleColor(im.Col.Button, V4(c[1], c[2], c[3], c[4] or 0.9))
+            im.PushStyleColor(im.Col.ButtonHovered, V4(c_hov[1], c_hov[2], c_hov[3], c_hov[4] or 1))
+            im.PushStyleColor(im.Col.ButtonActive, V4(c_act[1], c_act[2], c_act[3], c_act[4] or 1))
+            if im.Button(names[i] .. '##hzdir' .. i, V2(bw, 24)) then HZ.dir = i end
+            im.PopStyleColor(3)
+            hand()
+        end
+        gap(5)
+
+        local bh, nick = current()
+        Data.ofs_row('ch_hz_nav')
+        local nav_x = im.GetCursorPosX()
+        local total_players = #HZ.nicks
+        if im.Button('<##hzprev', V2(34, 24)) then HZ.sel = (HZ.sel - 1 < 0) and total_players or (HZ.sel - 1) end
+        hand()
+        im.SameLine(0, 8)
+        local lbl = nick or T(u8"Все игроки")
+        lbl = lbl .. '  (' .. HZ.sel .. '/' .. total_players .. ')'
+        local ts = im.CalcTextSize(lbl)
+        im.SetCursorPosX(math.max(im.GetCursorPosX(), nav_x + (W - ts.x) / 2))
+        im.Text(lbl)
+        im.SameLine(0, 0)
+        im.SetCursorPosX(math.max(0, nav_x + W - 34))
+        if im.Button('>##hznext', V2(34, 24)) then HZ.sel = (HZ.sel + 1 > total_players) and 0 or (HZ.sel + 1) end
+        hand()
+        gap(2)
+        Data.ofs_row('ch_hz_nav')
+        im.TextDisabled(HZ.dir == 1
+            and (nick and T(u8"Ваши попадания по игроку") or T(u8"Ваши попадания по всем"))
+            or (nick and T(u8"Попадания игрока по вам") or T(u8"Попадания всех по вам")))
+        gap(6)
+
+        local maxH, tot = 1, 0
+        for _, z in ipairs(ZONES) do
+            local v = bh[z.hk] or 0
+            if v > maxH then maxH = v end
+            tot = tot + v
+        end
+
+        local sc = 0.78
+        local boxW, boxH = 84, 148
+        Data.ofs_row('ch_hz_body')
+        local origin = im.GetCursorScreenPos()
+        im.InvisibleButton('##hzbody', V2(boxW, boxH))
+        local body_hov = im.IsItemHovered()
+        local dl = im.GetWindowDrawList()
+        local mp = im.GetMousePos()
+        local ox, oy = origin.x + boxW / 2, origin.y + 2
+        local ac = c_act
+        dl:AddRectFilled(V2(ox - 5 * sc, oy + 34 * sc), V2(ox + 5 * sc, oy + 38 * sc), pc(ac[1] * 0.3, ac[2] * 0.3, ac[3] * 0.3, 0.9))
+        local hov
+        for _, z in ipairs(ZONES) do
+            local hits = bh[z.hk] or 0
+            local cx, cy, rx, ry = ox + z.cx * sc, oy + z.cy * sc, z.rx * sc, z.ry * sc
+            local t = math.min(hits / maxH, 1.0)
+            drawEll(dl, cx, cy, rx, ry, pc(ac[1] * 0.25, ac[2] * 0.25, ac[3] * 0.25, 0.92))
+            if hits > 0 then
+                local hr, hg, hb = heat(t)
+                drawEll(dl, cx, cy, rx * 0.88, ry * 0.88, pc(hr, hg, hb, 0.15 + t * 0.70))
+            end
+            local dx, dy = (mp.x - cx) / rx, (mp.y - cy) / ry
+            local inz = body_hov and (dx * dx + dy * dy) <= 1.0
+            if inz then hov = { z = z, hits = hits } end
+            drawEll(dl, cx, cy, rx, ry, nil,
+                inz and pc(math.min(ac[1] * 1.5, 1), math.min(ac[2] * 1.5, 1), math.min(ac[3] * 1.5, 1), 1.0)
+                    or pc(ac[1], ac[2], ac[3], 0.85),
+                inz and 2.0 or 1.2)
+        end
+        if hov then
+            im.PushStyleVarVec2(im.StyleVar.WindowPadding, V2(8, 5))
+            im.PushStyleVarVec2(im.StyleVar.ItemSpacing, V2(4, 2))
+            im.BeginTooltip()
+            im.TextColored(V4(0.55, 0.85, 1.0, 1.0), T(hov.z.label))
+            im.Text(T(u8"Попаданий") .. ': ' .. hov.hits .. '  (' .. (tot > 0 and math.floor(hov.hits / tot * 100 + 0.5) or 0) .. '%)')
+            im.EndTooltip()
+            im.PopStyleVar(2)
+        end
+
+        im.SameLine(0, 8)
+        local tw = math.max(80, W - boxW - 8)
+        im.BeginChild('##hz_tbl', V2(tw, boxH), false)
+        im.TextDisabled(T(u8"Зона"))
+        im.SameLine(tw * 0.50); im.TextDisabled(T(u8"Поп."))
+        im.SameLine(tw * 0.76); im.TextDisabled('%')
+        for _, z in ipairs(ZONES) do
+            local hits = bh[z.hk] or 0
+            local t = math.min(hits / maxH, 1.0)
+            local col = V4(0.75, 0.80, 0.85, a)
+            if hits > 0 then local hr, hg, hb = heat(t); col = V4(hr, hg, hb, a) end
+            im.TextColored(col, T(z.label))
+            im.SameLine(tw * 0.50); im.TextColored(col, tostring(hits))
+            im.SameLine(tw * 0.76); im.TextColored(col, (tot > 0 and math.floor(hits / tot * 100 + 0.5) or 0) .. '%')
+        end
+        im.Separator()
+        im.Text(T(u8"Итого: ") .. tot)
+        im.EndChild()
+        gap(6)
+
+        Data.ofs_row('bt_hzreset')
+        if im.Button(T(u8"Сбросить зоны") .. '##hzreset', V2(W, 28)) then
+            if nick and D.players[nick] then
+                if HZ.dir == 1 then D.players[nick].out = newHits() else D.players[nick].inc = newHits() end
+            elseif HZ.dir == 1 then D.my = newHits() else D.recv = newHits() end
+            HZ.save()
+        end
+        hand()
+        gap(8)
+    end
+
+    do
+        local tr = {
+            ["Зоны попаданий"] = "Hit zones",
+            ["Зоны АКТИВНЫ"] = "Zones ACTIVE", ["Зоны ВЫКЛЮЧЕНЫ"] = "Zones OFF",
+            ["Трекинг зон попаданий"] = "Track hit zones",
+            ["Мои"] = "Mine", ["Чужие"] = "Others'",
+            ["Все игроки"] = "All players",
+            ["Ваши попадания по игроку"] = "Your hits on player", ["Ваши попадания по всем"] = "Your hits on everyone",
+            ["Попадания игрока по вам"] = "Player's hits on you", ["Попадания всех по вам"] = "Everyone's hits on you",
+            ["Голова"] = "Head", ["Грудь"] = "Chest", ["Живот"] = "Belly",
+            ["Л.рука"] = "L.arm", ["П.рука"] = "R.arm", ["Л.нога"] = "L.leg", ["П.нога"] = "R.leg",
+            ["Зона"] = "Zone", ["Поп."] = "Hits", ["Попаданий"] = "Hits", ["Итого: "] = "Total: ",
+            ["Сбросить зоны"] = "Reset zones",
+        }
+        for k, val in pairs(tr) do Data.UI_TRANSLATIONS[Fn.decodeSafe(u8(k))] = val end
+    end
+
+    Data_hz_save = function() if HZ.dirty then HZ.save() end end
+    Data_hz_register = function()
+        pcall(sampRegisterChatCommand, 'hz', function()
+            set_enabled(not HZ.enabled)
+            pcall(sampAddChatMessage, CBUGER_CP('{00CCFF}[CBUGER]{FFFFFF} ' .. Fn.L('Зоны попаданий: ', 'Hit zones: ')
+                .. (HZ.enabled and '{32CD32}ON' or '{FF4040}OFF')), -1)
+        end)
+        if not HZ.thread_started then
+            HZ.thread_started = true
+            lua_thread.create(function()
+                while true do
+                    wait(5000)
+                    if HZ.dirty then pcall(HZ.save) end
+                end
+            end)
+        end
+    end
+end
+
+do
     local OT = { target = nil, events = {}, miss_reported = false, error_reported = false }
     Data.ot = OT
     local im = Lib.imgui
@@ -13438,7 +13738,7 @@ end
 
 function CB.run()
     while not isSampAvailable() do wait(100) end
-    pcall(function() if Data_hm_register then Data_hm_register() end; if Data_cbug_register then Data_cbug_register() end; if Data_board_register then Data_board_register() end; if Data_keymap_register then Data_keymap_register() end; if Data_target_register then Data_target_register() end; if Data_control_register then Data_control_register() end; if Data_map_register then Data_map_register() end end)
+    pcall(function() if Data_hm_register then Data_hm_register() end; if Data_cbug_register then Data_cbug_register() end; if Data_board_register then Data_board_register() end; if Data_hz_register then Data_hz_register() end; if Data_keymap_register then Data_keymap_register() end; if Data_target_register then Data_target_register() end; if Data_control_register then Data_control_register() end; if Data_map_register then Data_map_register() end end)
     CBUGER_WAIT_RUNTIME_READY()
     wait(250)
     local loaded = Fn.load_combos_from_json()
@@ -14008,7 +14308,12 @@ function sampev.onSendBulletSync(data)
 end
 
 function sampev.onSendGiveDamage(playerId, damage, weapon, bodypart)
+    if CBUGER_HZ_onSendGiveDamage then pcall(CBUGER_HZ_onSendGiveDamage, playerId, damage, weapon, bodypart) end
     if CBUGSPEED_onSendGiveDamage then pcall(CBUGSPEED_onSendGiveDamage, playerId, damage, weapon, bodypart) end
+end
+
+function sampev.onSendTakeDamage(playerId, damage, weapon, bodypart)
+    if CBUGER_HZ_onSendTakeDamage then pcall(CBUGER_HZ_onSendTakeDamage, playerId, damage, weapon, bodypart) end
 end
 
 local function cbuger_toggle_window()
@@ -14056,7 +14361,7 @@ function onScriptTerminate(script, quit_game)
         pcall(function() imgui.Process = false end)
         pcall(sampSetCursorMode, 0)
         pcall(CB.terminate, script)
-        pcall(function() if Data_hm_save then Data_hm_save() end; if Data_cbug_save_stats then Data_cbug_save_stats() end; if Data_board_save then Data_board_save() end end)
+        pcall(function() if Data_hm_save then Data_hm_save() end; if Data_cbug_save_stats then Data_cbug_save_stats() end; if Data_board_save then Data_board_save() end; if Data_hz_save then Data_hz_save() end end)
         pcall(CBUGER_RETRY_PENDING_WRITES, true)
         pcall(CBUGER_RESTORE_IMGUI_TRANSLATION_PATCH)
         pcall(CBUGER_RESTORE_SHOWCURSOR_PATCH)
